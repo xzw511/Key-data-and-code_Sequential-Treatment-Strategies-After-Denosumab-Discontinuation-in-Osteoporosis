@@ -3,7 +3,7 @@
 
 Outputs only:
 - Figure4_effect_direction.png
-- Table3_direction_counts_with_exactP_and_WilsonCI.csv
+- Table3_direction_counts_with_WilsonCI.csv
 - Table9_RoB_summary.csv
 """
 
@@ -11,7 +11,6 @@ from pathlib import Path
 from math import sqrt
 
 import pandas as pd
-from scipy.stats import binomtest
 import matplotlib.pyplot as plt
 
 
@@ -21,12 +20,6 @@ OUT = HERE / "SWiM_reanalysis_output"
 OUT.mkdir(exist_ok=True)
 
 
-# Remove the obsolete output from the previous version, if present.
-legacy_summary = OUT / "SWiM_summary_counts.csv"
-if legacy_summary.exists():
-    legacy_summary.unlink()
-
-
 def wilson_ci(k, n, z=1.959963984540054):
     p = k / n
     den = 1 + z * z / n
@@ -34,7 +27,7 @@ def wilson_ci(k, n, z=1.959963984540054):
     half = z * sqrt(
         p * (1 - p) / n + z * z / (4 * n * n)
     ) / den
-    return center - half, center + half
+    return (0.0 if k == 0 else center - half), (1.0 if k == n else center + half)
 
 
 def time_code(s):
@@ -71,17 +64,26 @@ study = pd.read_excel(
 
 rob = pd.read_excel(
     INPUT,
-    sheet_name="Report_RoB_43"
+    sheet_name="Report_RoB_49"
 )
 
 bmd = study[
     study["Synthesis_Class"].eq("Primary BMD trajectory")
 ].copy()
 
+DIRECTION_CODES = {
+    "Favorable": 1,
+    "Increase within LSC": 0.1,
+    "Decrease within LSC": -0.1,
+    "Unfavorable": -1,
+    "Mixed/no clear": None,
+}
+
+
 
 # ============================================================
 # 1) Table 3
-# Exact two-sided sign test + Wilson 95% CI
+# Family counts and Wilson 95% CI
 # ============================================================
 
 rows = []
@@ -90,41 +92,38 @@ for (strategy, outcome, tw), g in bmd.groupby(
     ["Strategy_Family", "Standard_Outcome", "Time_Window"],
     sort=False
 ):
-    gb = g[
-        g["Study_Binary_Code"].isin([1, -1])
-    ]
+    # Distinct arms remain in the figure. Each family contributes once here.
+    directions = g.groupby("Study_Unit_ID", sort=False)["Study_Level_Direction"].agg(
+        lambda labels: labels.iloc[0] if labels.nunique() == 1 else "Mixed/no clear"
+    )
+    counts = directions.value_counts()
+    codes = directions.map(DIRECTION_CODES)
+    binary = codes.isin([1, -1])
+    n = int(binary.sum())
+    fav = int((codes == 1).sum())
+    unf = int((codes == -1).sum())
 
-    if len(gb) >= 2:
-        n = len(gb)
-        fav = int(
-            (gb["Study_Binary_Code"] == 1).sum()
-        )
-        unf = n - fav
-
-        p = binomtest(
-            fav,
-            n,
-            p=0.5,
-            alternative="two-sided"
-        ).pvalue
-
+    # Report the Wilson interval when at least two families reach either threshold.
+    lo = hi = None
+    if n >= 2:
         lo, hi = wilson_ci(fav, n)
 
-        rows.append([
-            strategy,
-            outcome,
-            tw,
-            n,
-            fav,
-            unf,
-            p,
-            lo,
-            hi,
-            "; ".join(
-                gb["Study_Unit_ID"].astype(str)
-            ),
-        ])
-
+    rows.append([
+        strategy,
+        outcome,
+        tw,
+        len(directions),
+        fav,
+        int(counts.get("Increase within LSC", 0)),
+        int(counts.get("Decrease within LSC", 0)),
+        unf,
+        int(counts.get("Mixed/no clear", 0)),
+        n,
+        lo,
+        hi,
+        "; ".join(directions.index[binary].astype(str)),
+        "; ".join(directions.index.astype(str)),
+    ])
 
 t8 = pd.DataFrame(
     rows,
@@ -132,13 +131,17 @@ t8 = pd.DataFrame(
         "Strategy_Family",
         "Outcome",
         "Time_Window",
-        "Binary_n",
+        "Total_families",
         "Favorable",
+        "Increase_within_LSC",
+        "Decrease_within_LSC",
         "Unfavorable",
-        "Exact_two_sided_P",
+        "Mixed_no_clear",
+        "Binary_n",
         "Wilson95_low",
         "Wilson95_high",
         "Study_IDs",
+        "Family_IDs",
     ]
 )
 
@@ -166,6 +169,7 @@ def rs(name, sub):
         c("RoB 2", "High risk"),
         c("ROBINS-I", "Moderate"),
         c("ROBINS-I", "Serious"),
+        c("ROBINS-I", "Critical"),
     ]
 
 
@@ -206,6 +210,7 @@ rdf = pd.DataFrame(
         "RoB2_High",
         "ROBINSI_Moderate",
         "ROBINSI_Serious",
+        "ROBINSI_Critical",
     ]
 )
 
@@ -225,14 +230,18 @@ groups = {}
 order = []
 reports_by_key = {}
 
+plot_columns = [
+    "SWiM_Main_Section", "Strategy_Family", "Study_Unit_ID", "Time_Window"
+]
+repeated_sites = bmd.duplicated(plot_columns + ["Standard_Outcome"], keep=False)
+split_families = set(
+    bmd.loc[repeated_sites, plot_columns].itertuples(index=False, name=None)
+)
+
 for _, r in bmd.iterrows():
 
-    key = (
-        r["SWiM_Main_Section"],
-        r["Strategy_Family"],
-        r["Study_Unit_ID"],
-        r["Time_Window"],
-    )
+    family_window = tuple(r[column] for column in plot_columns)
+    key = (*family_window, r["Treatment_Arm"] if family_window in split_families else "")
 
     if key not in groups:
         groups[key] = {}
@@ -244,17 +253,17 @@ for _, r in bmd.iterrows():
         if report and report not in reports_by_key[key]:
             reports_by_key[key].append(report)
 
-    groups[key][
-        r["Standard_Outcome"]
-    ] = r["Study_Level_Direction"]
+    site = r["Standard_Outcome"]
+    if site in groups[key]:
+        raise ValueError(f"Duplicate BMD site for the same treatment arm: {key}, {site}")
+    groups[key][site] = r["Study_Level_Direction"]
 
+
+window_order = {"W1": 1, "W2": 2, "W3": 3, "W4": 4}
+order.sort(key=lambda k: (window_order.get(time_code(k[3]), 5), k[0], k[1]))
 
 labels = [
-    (
-        f"{strategy_abbrev(k[1])} | "
-        f"{'; '.join(reports_by_key[k])} | "
-        f"{time_code(k[3])}"
-    )
+    f"{strategy_abbrev(k[1])} | {'; '.join(reports_by_key[k])} | {time_code(k[3])}"
     for k in order
 ]
 
@@ -265,22 +274,13 @@ fig, ax = plt.subplots(
 )
 
 
-for direction, marker, label in [
-    (
-        "Favorable trajectory",
-        "^",
-        "Favorable"
-    ),
-    (
-        "Unfavorable trajectory",
-        "v",
-        "Unfavorable"
-    ),
-    (
-        "Mixed/no clear trajectory",
-        "D",
-        "Mixed / no clear direction"
-    ),
+# The within-LSC circles use the same colors as their corresponding triangles.
+for direction, marker, color in [
+    ("Favorable", "^", "#1f77b4"),
+    ("Increase within LSC", "o", "#1f77b4"),
+    ("Unfavorable", "v", "#ff7f0e"),
+    ("Decrease within LSC", "o", "#ff7f0e"),
+    ("Mixed/no clear", "D", "#2ca02c"),
 ]:
 
     xs = []
@@ -306,7 +306,8 @@ for direction, marker, label in [
         ys,
         marker=marker,
         s=55,
-        label=label
+        color=color,
+        label=direction
     )
 
 
@@ -342,82 +343,61 @@ ax.set_xlabel(
 )
 
 ax.set_ylabel(
-    "Strategy | Reports | post-DMAb time window"
+    "Strategy | Reports | Post-DMAb time window"
 )
 
+# Leave room above the first study for the compact legend.
+ax.set_ylim(top=-4.8)
 ax.legend(
     loc="upper right",
+    title="LSC = 3%",
     frameon=False
 )
 
 
-prev = None
+previous_window = previous_strategy = None
 
 for yi, k in enumerate(order):
-
-    if (
-        prev is not None
-        and k[0] != prev
-    ):
-        ax.axhline(
-            yi - 0.5,
-            linewidth=0.8
-        )
-
-    prev = k[0]
+    window, strategy = time_code(k[3]), k[1]
+    if yi and window != previous_window:
+        ax.axhline(yi - 0.5, color="#6b7280", linewidth=1.1)
+    elif yi and strategy != previous_strategy:
+        ax.axhline(yi - 0.5, color="#d1d5db", linewidth=0.6)
+    previous_window, previous_strategy = window, strategy
 
 
 # ============================================================
 # 4) Hard checks
-# Stop if the retained submission data have changed
-# ============================================================
-
-# Study-level BMD data
-assert len(bmd) == 103, (
-    f"Expected 103 primary BMD rows, "
-    f"found {len(bmd)}"
+# Check the current input and output without hard-coding the submitted counts.
+assert bmd["S7_Excel_Row"].is_unique, "Each S7 Excel row must be unique"
+assert bmd["Standard_Outcome"].isin(site_x).all(), "Unknown BMD site"
+assert bmd["Study_Level_Direction"].isin(DIRECTION_CODES).all(), "Unknown direction"
+assert bmd["LSC_Reference"].eq(0.03).all(), "Expected a uniform 3% reference"
+expected_codes = bmd["Study_Level_Direction"].map(DIRECTION_CODES)
+actual_codes = bmd["Study_Binary_Code"]
+assert (actual_codes.eq(expected_codes) | (actual_codes.isna() & expected_codes.isna())).all(), (
+    "Direction and numeric code disagree"
 )
-
-assert (
-    bmd["Study_Binary_Code"]
-    .isin([1, -1])
-    .sum()
-    == 99
-), "Expected 99 binary BMD directions"
-
-assert (
-    (bmd["Study_Binary_Code"] == 1).sum()
-    == 41
-), "Expected 41 favorable BMD directions"
-
-assert (
-    (bmd["Study_Binary_Code"] == -1).sum()
-    == 58
-), "Expected 58 unfavorable BMD directions"
-
-assert (
-    (~bmd["Study_Binary_Code"].isin([1, -1])).sum()
-    == 4
-), "Expected 4 mixed/no-clear BMD directions"
-
 
 # RoB data
 assert (
     rob["Census_ID"].nunique()
-    == 43
-), "Expected 43 RoB reports"
+    == 49
+), "Expected 49 RoB reports"
 
 assert (
     rob["Study_Unit_ID"].nunique()
-    == 24
-), "Expected 24 RoB study units"
+    == 28
+), "Expected 28 RoB study units"
 
 
 # Table 3
-assert len(t8) == 17, (
-    f"Expected 17 Table 3 rows, "
-    f"found {len(t8)}"
-)
+direction_counts = [
+    "Favorable", "Increase_within_LSC", "Decrease_within_LSC",
+    "Unfavorable", "Mixed_no_clear",
+]
+assert t8[direction_counts].sum(axis=1).eq(t8["Total_families"]).all()
+assert (t8["Favorable"] + t8["Unfavorable"]).eq(t8["Binary_n"]).all()
 
 
 # Table 9
@@ -440,18 +420,9 @@ assert all(reports_by_key[k] for k in order), (
     "Expected at least one report label for every Figure 4 row"
 )
 
-assert len(order) == 46, (
-    f"Expected 46 Figure 4 rows, "
-    f"found {len(order)}"
+assert sum(len(sites) for sites in groups.values()) == len(bmd), (
+    "Each included BMD result must appear once in the figure"
 )
-
-assert (
-    sum(
-        len(v)
-        for v in groups.values()
-    )
-    == 103
-), "Expected 103 Figure 4 site-direction points"
 
 
 # ============================================================
@@ -460,7 +431,7 @@ assert (
 # ============================================================
 
 t8.to_csv(
-    OUT / "Table3_direction_counts_with_exactP_and_WilsonCI.csv",
+    OUT / "Table3_direction_counts_with_WilsonCI.csv",
     index=False,
     encoding="utf-8-sig"
 )

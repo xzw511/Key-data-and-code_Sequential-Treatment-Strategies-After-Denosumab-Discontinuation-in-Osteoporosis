@@ -4,16 +4,19 @@
  Meta-analysis of sequential treatment after denosumab
 ================================================================================
  Usage: modify INPUT_FILE and OUTPUT_DIR below, then run
-        python run_meta_analysis.py
+        python meta_analysis.py
  Dependencies: pandas / numpy / scipy / matplotlib / openpyxl
 
  Outputs:
    OUTPUT_DIR/01_Cleaned_Dataset.xlsx      complete cleaning and conversion record
    OUTPUT_DIR/02_Meta_Analysis_Results.xlsx    primary, heterogeneity, sensitivity, and bias results
    OUTPUT_DIR/figures/*.png / *.svg     publication-ready static figures and animated SVG figures
+ If a result file is locked, a complete run is saved in a separate sibling folder.
 ================================================================================
 """
 import os, re, math, warnings
+from datetime import datetime
+from tempfile import NamedTemporaryFile, mkdtemp
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -25,9 +28,7 @@ INPUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meta_data
 
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meta_analysis_output")
 
-FIG_DIR = os.path.join(OUTPUT_DIR, "figures")
-
-FIG_DIR    = os.path.join(OUTPUT_DIR, "figures")
+WORKBOOK_NAMES = ("01_Cleaned_Dataset.xlsx", "02_Meta_Analysis_Results.xlsx")
 
 
 SHEET_MAP = {
@@ -40,13 +41,6 @@ SITES = [("LS", "Lumbar spine"), ("FN", "Femoral neck"), ("TH", "Total hip")]
 Z975  = 1.959963984540054
 
 DISPERSION_AS_SD = ("Ha 2022",)
-
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-os.makedirs(FIG_DIR, exist_ok=True)
-
-
-
-
 
 #   SEM → SD :  SD = SEM × √n
 
@@ -232,7 +226,7 @@ def meta_analyze(y, se, n=None, model="DL", hksj=False, alpha=0.05):
     se: study standard errors (%)
     model: 'DL' | 'REML' | 'PM' | 'FE'
     hksj: apply Hartung-Knapp-Sidik-Jonkman variance adjustment
-    Returns pooled effect, CI, heterogeneity statistics, and prediction interval.
+    Returns the effect, 95% CI and heterogeneity statistics.
     """
     y = np.asarray(y, float); se = np.asarray(se, float)
     v = se ** 2; k = len(y)
@@ -253,7 +247,7 @@ def meta_analyze(y, se, n=None, model="DL", hksj=False, alpha=0.05):
     if hksj and k > 1:
         se_theta = math.sqrt(np.sum(w * (y - theta) ** 2) / ((k - 1) * np.sum(w)))
         crit = stats.t.ppf(1 - alpha / 2, k - 1)
-        pval = 2 * (1 - stats.t.cdf(abs(theta / se_theta), k - 1))
+        pval = 2 * stats.t.sf(abs(theta / se_theta), k - 1)
     else:
         crit = stats.norm.ppf(1 - alpha / 2)
         pval = 2 * (1 - stats.norm.cdf(abs(theta / se_theta)))
@@ -261,17 +255,11 @@ def meta_analyze(y, se, n=None, model="DL", hksj=False, alpha=0.05):
     I2 = max(0.0, (Q - (k - 1)) / Q * 100) if (k > 1 and Q > 0) else 0.0
     p_q = 1 - stats.chi2.cdf(Q, df_q) if k > 1 else np.nan
 
-    if k >= 3:
-        tcrit = stats.t.ppf(1 - alpha / 2, k - 2)
-        pi_half = tcrit * math.sqrt(tau2 + se_theta ** 2)
-        pi = (theta - pi_half, theta + pi_half)
-    else:
-        pi = (np.nan, np.nan)
     return dict(k=k, N=int(np.sum(n)) if n is not None else np.nan,
                 theta=theta, se=se_theta, lo=theta - crit * se_theta,
                 hi=theta + crit * se_theta, p=pval, Q=Q, df=df_q, p_Q=p_q,
                 I2=I2, tau2=tau2, tau=math.sqrt(tau2), H2=Q / df_q if k > 1 else 1.0,
-                pi_lo=pi[0], pi_hi=pi[1], model=model, hksj=hksj,
+                model=model, hksj=hksj,
                 w_pct=(w / np.sum(w) * 100))
 
 
@@ -289,7 +277,7 @@ def egger_test(y, se):
 
 
 
-def run_primary(df, model="DL", hksj=False):
+def run_primary(df, model="DL", hksj=True):
     """Pool by sequential regimen and measurement site; with k=1, report without pooling."""
     out = []
     for site, site_cn in SITES:
@@ -302,9 +290,12 @@ def run_primary(df, model="DL", hksj=False):
             out.append(dict(site=site, site_name=site_cn, plan=plan,
                             plan_en=s.plan_en.iloc[0], k_studies=r["k"], N_total=r["N"],
                             pooled_change=r["theta"], CI_lower=r["lo"], CI_upper=r["hi"],
-                            SE=r["se"], P_value=r["p"], Q=r["Q"], Q_df=r["df"],
-                            Q_p=r["p_Q"], I2=r["I2"], tau2=r["tau2"], tau=r["tau"],
-                            prediction_lower=r["pi_lo"], prediction_upper=r["pi_hi"]))
+                            SE=r["se"], P_value=r["p"] if r["k"] > 1 else np.nan,
+                            Q=r["Q"] if r["k"] > 1 else np.nan,
+                            Q_df=r["df"] if r["k"] > 1 else np.nan,
+                            Q_p=r["p_Q"], I2=r["I2"] if r["k"] > 1 else np.nan,
+                            tau2=r["tau2"] if r["k"] > 1 else np.nan,
+                            tau=r["tau"] if r["k"] > 1 else np.nan))
     return pd.DataFrame(out)
 
 
@@ -330,10 +321,10 @@ def leave_one_out(df):
     for (plan, site), s in df.groupby(["plan", "site"], sort=False):
         if len(s) < 3:
             continue
-        full = meta_analyze(s.mean_change.values, s.SE.values, s.n.values)
+        full = meta_analyze(s.mean_change.values, s.SE.values, s.n.values, hksj=True)
         for i in range(len(s)):
             sub = s.drop(s.index[i])
-            r = meta_analyze(sub.mean_change.values, sub.SE.values, sub.n.values)
+            r = meta_analyze(sub.mean_change.values, sub.SE.values, sub.n.values, hksj=True)
             out.append(dict(plan=plan, site=site, omitted_study=s.study.iloc[i], remaining_k=r["k"],
                             pooled_change=r["theta"], CI_lower=r["lo"], CI_upper=r["hi"],
                             I2=r["I2"], P_value=r["p"],
@@ -361,10 +352,10 @@ def run_sensitivity(path, df_main):
     """S2-S10: rerun all regimen-by-site strata under nine scenarios."""
     scen = {}
 
-    scen["S2 Fixed-effect model"]        = run_primary(df_main, model="FE")
-    scen["S3 REML estimate of τ²"]         = run_primary(df_main, model="REML")
-    scen["S4 Paule-Mandel estimate of τ²"] = run_primary(df_main, model="PM")
-    scen["S5 HKSJ variance adjustment"]       = run_primary(df_main, hksj=True)
+    scen["S2 Fixed-effect model"]        = run_primary(df_main, model="FE", hksj=False)
+    scen["S3 REML estimate of τ² (Wald)"]  = run_primary(df_main, model="REML", hksj=False)
+    scen["S4 Paule-Mandel estimate of τ² (Wald)"] = run_primary(df_main, model="PM", hksj=False)
+    scen["S5 DL-Wald (former primary)"]   = run_primary(df_main, hksj=False)
 
 
     scen["S6 Native SEM/SD only"] = run_primary(df_main[df_main.dispersion_type.str.startswith(("SEM", "SD"))])
@@ -398,7 +389,7 @@ def run_sensitivity(path, df_main):
     sens = pd.DataFrame(rows)
     main = run_primary(df_main)[["site", "plan", "k_studies", "pooled_change", "CI_lower", "CI_upper", "I2", "P_value"]]
     main.columns = ["site", "plan", "k", "pooled_change", "CI_lower", "CI_upper", "I2", "P_value"]
-    main.insert(0, "scenario", "S0 Primary analysis (DL random effects)")
+    main.insert(0, "scenario", "S0 Primary analysis (DL-HKSJ)")
     sens = pd.concat([main, sens], ignore_index=True)
     m = main.set_index(["site", "plan"])["pooled_change"]
     sens["difference_from_primary"] = sens.apply(lambda r: r.pooled_change - m.get((r.site, r.plan), np.nan), axis=1)
@@ -430,6 +421,18 @@ def run_bias(df):
     return pd.DataFrame(out)
 
 
+
+
+def save_workbook(workbook, path_out):
+    """Replace a result only after the new workbook has been written successfully."""
+    with NamedTemporaryFile(dir=os.path.dirname(path_out), suffix=".xlsx", delete=False) as temp:
+        path_temp = temp.name
+    try:
+        workbook.save(path_temp)
+        os.replace(path_temp, path_out)
+    finally:
+        if os.path.exists(path_temp):
+            os.unlink(path_temp)
 
 
 def export_clean_workbook(df, path_out):
@@ -492,7 +495,7 @@ def export_clean_workbook(df, path_out):
         for cell in row:
             cell.font = Font(name="Arial", size=10)
             cell.alignment = Alignment(vertical="center", wrap_text=True)
-    wb.save(path_out)
+    save_workbook(wb, path_out)
 
 
 def export_result_workbook(tables, path_out):
@@ -503,6 +506,11 @@ def export_result_workbook(tables, path_out):
     wb = Workbook(); wb.remove(wb.active)
     hdr_fill = PatternFill("solid", fgColor="1F4E79")
     thin = Side(style="thin", color="BFBFBF")
+    submission_widths = {
+        "Table1_Included_Studies": {"C": 21, "G": 21},
+        "Table4_Leave_One_Out": {"F": 11},
+        "Table5_Scenario_Sensitivity": {"F": 11},
+    }
     for name, (df_t, note) in tables.items():
         ws = wb.create_sheet(name[:31])
         ws.append([note]); ws.append([])
@@ -519,13 +527,15 @@ def export_result_workbook(tables, path_out):
             ws.column_dimensions[get_column_letter(c)].width = max(
                 11, min(30, int(df_t.iloc[:, c - 1].astype(str).str.len().max() if len(df_t) else 11) + 4,
                         ))
+        for column, width in submission_widths.get(name, {}).items():
+            ws.column_dimensions[column].width = width
         for row in ws.iter_rows(min_row=4, max_row=ws.max_row, max_col=len(df_t.columns)):
             for cell in row:
                 cell.font = Font(name="Arial", size=10)
                 cell.border = Border(left=thin, right=thin, top=thin, bottom=thin)
                 cell.alignment = Alignment(vertical="center", horizontal="center")
         ws.freeze_panes = "A4"
-    wb.save(path_out)
+    save_workbook(wb, path_out)
 
 
 # ================================ 7. Create figures ====================================
@@ -566,9 +576,12 @@ def build_forest_spec(df, res, site, site_cn):
             rows.append(dict(kind="study", label=f"　{x.study}", n=int(x.n),
                              est=x.mean_change, lo=x.CI_lower, hi=x.CI_upper,
                              w=m["w_pct"][i], color=PLAN_COLOR[plan]))
-        het = (f"I²={r.I2:.1f}%，τ²={r.tau2:.2f}，P={r.Q_p:.3f}"
-               if r.k_studies > 1 else "One study only; not pooled")
-        rows.append(dict(kind="summary", label=f"  Pooled effect (k={int(r.k_studies)}，N={int(r.N_total)}）",
+        if r.k_studies > 1:
+            q_p = "P < 0.001" if r.Q_p < 0.001 else f"P = {r.Q_p:.3f}"
+            het = f"I²={r.I2:.1f}%，τ²={r.tau2:.2f}，Q: {q_p}"
+        else:
+            het = "One study only; not pooled"
+        rows.append(dict(kind="summary", label=f"  Pooled effect (k={int(r.k_studies)}，N={int(r.N_total)}）" if r.k_studies > 1 else f"  Individual estimate (n={int(r.N_total)})",
                          est=r.pooled_change, lo=r.CI_lower, hi=r.CI_upper, p=r.P_value,
                          het=het, color=PLAN_COLOR[plan]))
         rows.append(dict(kind="blank"))
@@ -577,7 +590,7 @@ def build_forest_spec(df, res, site, site_cn):
     return rows
 
 
-def draw_forest_png(rows, title, subtitle, out_png, xlabel="12-month BMD change after discontinuation (%)", show_title=False):
+def draw_forest_png(rows, title, subtitle, out_png, xlabel="12-month BMD change from sequential treatment initiation (%)", show_title=False):
     n = len(rows)
     fig_h = max(3.2, 0.42 * n + 1.9)
     fig, ax = plt.subplots(figsize=(11.2, fig_h))
@@ -642,7 +655,7 @@ def _nice_ticks(lo, hi, target=8):
     return [round(t0 + i * step, 6) for i in range(int((hi - t0) / step) + 1)]
 
 
-def write_forest_svg(rows, title, subtitle, out_svg, xlabel="12-month BMD change after discontinuation (%)"):
+def write_forest_svg(rows, title, subtitle, out_svg, xlabel="12-month BMD change from sequential treatment initiation (%)"):
     """Write SVG with SMIL entry animation."""
     vals = [r for r in rows if r["kind"] in ("study", "summary")]
     lo = min(min(r["lo"] for r in vals), 0) - 1.2
@@ -775,7 +788,7 @@ def fig_summary_matrix(res, out_base):
     gl = min(res.CI_lower.min(), 0) - 1.2; gh = max(res.CI_upper.max(), 0) + 1.2
     for ax in axes:
         ax.set_xlim(gl, gh)
-    axes[1].set_xlabel("12-month BMD change after denosumab discontinuation (%, random-effects pooled estimate and 95% CI)", fontsize=10)
+    axes[1].set_xlabel("BMD change from sequential treatment initiation to 12 months (%, 95% CI)", fontsize=10)
     _t = [fig.suptitle("Figure 4  Pooled effects across sequential regimens and measurement sites", x=0.01, ha="left",
                        fontsize=13, fontweight="bold")]
     fig.tight_layout(rect=[0, 0, 1, 0.94])
@@ -879,11 +892,13 @@ def main():
     df = load_and_clean(INPUT_FILE)
     print(f"   Analysis unit {len(df)} / analysis arms {df.study.nunique()} / regimens {df.plan.nunique()}")
 
-    print("2. Primary analysis (DerSimonian-Laird random effects)…")
+    print("2. Primary analysis (DerSimonian-Laird with HKSJ inference)…")
     res = run_primary(df)
 
     print("3. Between-regimen difference test …")
-    sg = pd.DataFrame([x for x in (subgroup_test(res, s) for s, _ in SITES) if x])
+    # Keep the original exploratory Q_between calculation on the Wald scale.
+    wald = run_primary(df, hksj=False)
+    sg = pd.DataFrame([x for x in (subgroup_test(wald, s) for s, _ in SITES) if x])
     sg["site_name"] = sg.site.map(dict(SITES))
 
     print("4. Sensitivity analyses (leave-one-out + 10 scenarios)…")
@@ -893,8 +908,34 @@ def main():
     print("5. Small-study effect test …")
     bias = run_bias(df)
 
+    output_dir = OUTPUT_DIR
+    try:
+        # Check both Excel outputs before overwriting either of them.
+        for name in WORKBOOK_NAMES:
+            path = os.path.join(output_dir, name)
+            if os.path.isfile(path):
+                with open(path, "r+b"):
+                    pass
+        write_outputs(output_dir, df, res, sg, loo, sens, bias)
+    except PermissionError as error:
+        default_dir = os.path.abspath(OUTPUT_DIR)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_dir = mkdtemp(prefix=f"{os.path.basename(default_dir)}_rerun_{timestamp}_",
+                             dir=os.path.dirname(default_dir))
+        print(f"Original output location is busy or not writable: {error.filename or default_dir}")
+        print(f"Saving all results in a new folder: {output_dir}")
+        write_outputs(output_dir, df, res, sg, loo, sens, bias)
+
+    print("Done. Output directory:", output_dir)
+    return df, res, sg, loo, sens, bias
+
+
+def write_outputs(output_dir, df, res, sg, loo, sens, bias):
+    fig_dir = os.path.join(output_dir, "figures")
+    os.makedirs(fig_dir, exist_ok=True)
+
     print("6. Export tables …")
-    export_clean_workbook(df, os.path.join(OUTPUT_DIR, "01_Cleaned_Dataset.xlsx"))
+    export_clean_workbook(df, os.path.join(output_dir, WORKBOOK_NAMES[0]))
 
     t1 = df.pivot_table(index=["plan", "study"], columns="site",
                         values=["n", "mean_change", "SD"], aggfunc="first")
@@ -902,33 +943,30 @@ def main():
     t1 = t1.reset_index()
     tables = {
         "Table1_Included_Studies": (t1, "Table 1  Characteristics of included analysis units and converted effect measures (%, converted SD)"),
-        "Table2_Primary_Analysis": (res.round(4), "Table 2  Random-effects pooled results by sequential regimen and site (DerSimonian-Laird)"),
-        "Table3_Between_Regimen_Test": (sg.round(4), "Table 3  Between-regimen difference test within each site (Q_between)"),
+        "Table2_Primary_Analysis": (res.round(4), "Table 2  Random-effects pooled results by sequential regimen and site (DerSimonian-Laird with HKSJ inference)"),
+        "Table3_Between_Regimen_Test": (sg.round(4), "Table 3  Exploratory between-regimen Q using DL-Wald SEs"),
         "Table4_Leave_One_Out": (loo.round(4), "Table 4  Leave-one-out sensitivity analysis (strata with k>=3 only)"),
-        "Table5_Scenario_Sensitivity": (sens.round(4), "Table 5  Scenario sensitivity analysis (S0 primary + S2-S11)"),
+        "Table5_Scenario_Sensitivity": (sens.round(4), "Table 5  Scenario sensitivity analysis (S0 primary + S2-S10)"),
         "Table6_Small_Study_Effects": (bias.round(4), "Table 6  Egger test (k<10 in each stratum; exploratory only)"),
         "Table7_Cleaned_Unit_Data": (df.drop(columns=["plan_en", "subsequent_drug"]).round(4),
                                 "Table 7  Cleaned and standardized analysis-unit data"),
     }
-    export_result_workbook(tables, os.path.join(OUTPUT_DIR, "02_Meta_Analysis_Results.xlsx"))
+    export_result_workbook(tables, os.path.join(output_dir, WORKBOOK_NAMES[1]))
 
     print("7. Create figures …")
     for idx, (site, site_cn) in enumerate(SITES, start=1):
         spec = build_forest_spec(df, res, site, site_cn)
         title = f"Figure {idx}  Forest plot of BMD change after sequential treatment following denosumab: {site_cn} BMD change"
-        subtitle = "Effect: percentage BMD change from month 0 to month 12 after subsequent treatment following denosumab discontinuation; DerSimonian-Laird random-effects model"
-        base = os.path.join(FIG_DIR, f"Fig{idx}_Forest_Plot_{site_cn}")
+        subtitle = "Effect: percentage BMD change from month 0 to month 12 after subsequent treatment following denosumab discontinuation; DerSimonian-Laird random effects with HKSJ inference"
+        base = os.path.join(fig_dir, f"Fig{idx}_Forest_Plot_{site_cn}")
         draw_forest_png(spec, title, subtitle, base + ".png")
         write_forest_svg(spec, title, subtitle, base + ".svg")
-    fig_summary_matrix(res, os.path.join(FIG_DIR, "Fig4_Regimen_Site_Pooled_Effects"))
-    fig_loo(loo, res, "LS", os.path.join(FIG_DIR, "Fig5_Leave-one-out_Lumbar spine"))
-    fig_scenarios(sens, "LS", os.path.join(FIG_DIR, "Fig6_Scenario sensitivity_Lumbar spine"))
+    fig_summary_matrix(res, os.path.join(fig_dir, "Fig4_Regimen_Site_Pooled_Effects"))
+    fig_loo(loo, res, "LS", os.path.join(fig_dir, "Fig5_Leave-one-out_Lumbar spine"))
+    fig_scenarios(sens, "LS", os.path.join(fig_dir, "Fig6_Scenario sensitivity_Lumbar spine"))
     er = bias[(bias.plan.str.startswith("All")) & (bias.site == "LS")]
-    fig_funnel(df, res, "LS", os.path.join(FIG_DIR, "Fig7_Funnel_Plot_Lumbar_Spine"),
+    fig_funnel(df, res, "LS", os.path.join(fig_dir, "Fig7_Funnel_Plot_Lumbar_Spine"),
                float(er.P_value.iloc[0]) if len(er) else None)
-
-    print("Done. Output directory:", OUTPUT_DIR)
-    return df, res, sg, loo, sens, bias
 
 
 if __name__ == "__main__":
