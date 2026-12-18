@@ -726,7 +726,7 @@ def write_forest_svg(rows, title, subtitle, out_svg, xlabel="12-month BMD change
             o.append(f'<text x="{PX1+30}" y="{y+4:.0f}" font-size="12.5" font-weight="700" fill="{INK}">'
                      f'{_fmt(r["est"])} ({_fmt(r["lo"])}, {_fmt(r["hi"])}){star}</text>')
             o.append(f'<text x="{W-70}" y="{y+4:.0f}" font-size="12" fill="{MUTE}">100%</text>')
-            o.append(f'<text x="40" y="{y+18:.0f}" font-size="10.5" font-style="italic" fill="{MUTE}">{r["het"]}</text>')
+            o.append(f'<text x="40" y="{y+18:.0f}" font-size="10.5" font-style="italic" fill="{MUTE}">{r["het"].replace("<", "&lt;")}</text>')
     o.append(f'<text x="24" y="{H-10}" font-size="10.5" fill="{MUTE}">'
              f'Note: square area is proportional to random-effects weight; diamonds show pooled effects and 95% CIs; *P&lt;0.05, **P&lt;0.01, ***P&lt;0.001.</text>')
     o.append("</svg>")
